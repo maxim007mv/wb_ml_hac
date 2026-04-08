@@ -24,26 +24,33 @@ function App() {
   const [dashboard, setDashboard] = useState<DashboardData>(EMPTY_DASHBOARD);
 
   // ─── Fetch data from backend ───────────────────────────
-  const refreshData = useCallback(async (route: string) => {
-    if (!route) return;
+  const refreshData = useCallback(async (route?: string) => {
     try {
       const data = await fetchDashboardData(route);
       setDashboard(data);
+      if (!selectedRoute && data.chart_data?.route_id) {
+        setSelectedRoute(String(data.chart_data.route_id));
+      }
     } catch (err) {
       console.error("API error:", err);
       showToast("Ошибка связи с бэкендом", "error");
     }
-  }, []);
+  }, [selectedRoute]);
 
   // ─── Initial load ──────────────────────────────────────
   useEffect(() => {
     (async () => {
       try {
-        const data = await fetchDashboardData("route_404");
+        const data = await fetchDashboardData();
         setDashboard(data);
         // Pick source route from response
         const routes = data.routes ?? [];
-        const initial = routes.length > 0 ? String(routes[0]) : "route_404";
+        const initial =
+          data.chart_data?.route_id
+            ? String(data.chart_data.route_id)
+            : routes.length > 0
+              ? String(routes[0])
+              : "";
         setSelectedRoute(initial);
       } catch (err) {
         console.error("Initial load failed:", err);
@@ -69,7 +76,11 @@ function App() {
 
   // ─── When route changes, re-fetch ─────────────────────
   useEffect(() => {
-    if (selectedRoute) refreshData(selectedRoute);
+    if (selectedRoute) {
+      refreshData(selectedRoute);
+    } else {
+      refreshData();
+    }
   }, [selectedRoute, refreshData]);
 
   // ─── Polling every 5s ─────────────────────────────────
@@ -111,6 +122,7 @@ function App() {
               routeId={dashboard.chart_data.route_id}
               routes={(dashboard.routes ?? []).map(String)}
               timeline={chartTimeline}
+              forecastSteps={dashboard.meta?.forecast_steps}
               onSelectRoute={setSelectedRoute}
             />
           </div>

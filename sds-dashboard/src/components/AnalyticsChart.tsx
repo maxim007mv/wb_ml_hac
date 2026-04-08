@@ -16,6 +16,7 @@ interface AnalyticsChartProps {
   routeId: string;
   routes: string[];
   timeline: TimelinePoint[];
+  forecastSteps?: number;
   onSelectRoute: (id: string) => void;
 }
 
@@ -23,6 +24,7 @@ export function AnalyticsChart({
   routeId,
   routes,
   timeline,
+  forecastSteps,
   onSelectRoute,
 }: AnalyticsChartProps) {
   // Find the "now" boundary for the reference line
@@ -30,6 +32,10 @@ export function AnalyticsChart({
     (pt) => pt.fact !== null && pt.forecast !== null
   );
   const nowTime = nowIndex >= 0 ? timeline[nowIndex].time : null;
+  const stepCount =
+    forecastSteps ??
+    timeline.filter((pt) => pt.fact === null && pt.forecast !== null).length;
+  const horizonHours = (stepCount * 30) / 60;
 
   const CustomTooltip = ({ active, payload, label }: any) => {
     if (!active || !payload?.length) return null;
@@ -82,7 +88,7 @@ export function AnalyticsChart({
             Прогноз отгрузок
           </h2>
           <p className="text-xs text-slate-500 mt-1">
-            Окно прогнозирования: 2 часа с шагом 30 мин
+            Окно прогнозирования: {stepCount} шагов ({horizonHours.toFixed(1)} ч) с шагом 30 мин
           </p>
         </div>
 

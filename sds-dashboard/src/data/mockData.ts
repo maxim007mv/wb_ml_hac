@@ -31,6 +31,11 @@ export interface DashboardData {
     total_forecast_volume: number;
     total_trucks_needed: number;
   };
+  meta?: {
+    forecast_steps: number;
+    routes_count: number;
+    data_mode: string;
+  };
   routes: string[];
   chart_data: {
     route_id: string;
@@ -49,8 +54,11 @@ export async function fetchRoutes(): Promise<string[]> {
 }
 
 /** GET /api/forecast?route_id=... — основные данные (history + ML forecast) */
-export async function fetchDashboardData(routeId: string): Promise<DashboardData> {
-  const res = await fetch(`${API_BASE}/api/forecast?route_id=${encodeURIComponent(routeId)}`);
+export async function fetchDashboardData(routeId?: string): Promise<DashboardData> {
+  const url = routeId
+    ? `${API_BASE}/api/forecast?route_id=${encodeURIComponent(routeId)}`
+    : `${API_BASE}/api/forecast`;
+  const res = await fetch(url);
   if (!res.ok) throw new Error(`fetchDashboardData failed: ${res.status}`);
   return res.json();
 }

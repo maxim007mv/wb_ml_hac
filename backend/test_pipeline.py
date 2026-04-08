@@ -37,8 +37,9 @@ def test_model_files():
     check((MODELS_DIR / "feature_cols.json").exists(), "feature_cols.json существует")
     check((MODELS_DIR / "hist_maps.pkl").exists(), "hist_maps.pkl существует")
     check((MODELS_DIR / "route_office.pkl").exists(), "route_office.pkl существует")
-    for step in range(1, 5):
-        check((MODELS_DIR / f"model_step_{step}.txt").exists(), f"model_step_{step}.txt существует")
+    model_files = sorted(MODELS_DIR.glob("model_step_*.txt"))
+    check(len(model_files) > 0, "Найдены model_step_*.txt")
+    print(f"       Найдено моделей: {len(model_files)}")
     
     with open(MODELS_DIR / "feature_cols.json") as f:
         feature_cols = json.load(f)
@@ -58,7 +59,7 @@ def test_ml_engine():
     
     check(not engine.train_df.empty, f"train_df загружен: {engine.train_df.shape}")
     check(not engine.test_df.empty, f"test_df загружен: {engine.test_df.shape}")
-    check(len(engine.models) == 4, f"Загружено {len(engine.models)} моделей")
+    check(len(engine.models) > 0, f"Загружено {len(engine.models)} моделей")
     check(len(engine.feature_cols) > 10, f"Feature cols: {len(engine.feature_cols)}")
     check(engine.hist_maps is not None and len(engine.hist_maps) > 0, "hist_maps загружены")
     check(engine.route_office is not None, "route_office загружен")

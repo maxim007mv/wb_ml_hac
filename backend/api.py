@@ -29,7 +29,7 @@ def get_routes():
     return engine.get_available_routes()
 
 @app.get("/api/forecast")
-def get_forecast(route_id: str = Query("route_404"), current_time: str = Query(None)):
+def get_forecast(route_id: str = Query(None), current_time: str = Query(None)):
     """
     Основной метод получения данных графиков
     """

@@ -105,8 +105,10 @@ env_int = ml.env_int
 env_float = ml.env_float
 env_int_list = ml.env_int_list
 
-# Количество шагов прогноза для дашборда (4 шага x 30 мин = 2 часа)
-DASHBOARD_FORECAST_STEPS = 4
+# По умолчанию берём полный горизонт (10 шагов по 30 минут) и
+# разрешаем переопределить его через переменную окружения.
+DASHBOARD_FORECAST_STEPS = max(1, env_int("DASHBOARD_FORECAST_STEPS", 10))
+TRUCK_CAPACITY = max(1, env_int("TRUCK_CAPACITY", 33))
 
 
 class MLEngine:
@@ -124,18 +126,23 @@ class MLEngine:
         self.models_dir = Path(models_dir) if models_dir else base / "models"
 
         # ML state
-        self.cfg: Optional[ml.Config] = None
+        self.cfg: Optional[Config] = None
         self.train_df: Optional[pd.DataFrame] = None
         self.test_df: Optional[pd.DataFrame] = None
         self.models: Dict[int, lgb.Booster] = {}
+        self.model_steps: List[int] = []
         self.hist_maps: Dict[str, object] = {}
         self.route_office: Optional[pd.Series] = None
         self.feature_cols: List[str] = []
         self.last_rows: Optional[pd.DataFrame] = None
+        self.forecast_steps: int = DASHBOARD_FORECAST_STEPS
 
         # Dashboard state
         self.current_virtual_time: Optional[pd.Timestamp] = None
         self._all_routes: List = []
+        self._all_routes_set: set = set()
+        self._snapshot_time: Optional[pd.Timestamp] = None
+        self._snapshot_data: Optional[Dict[str, object]] = None
 
     # ==========================================================
     #  ИНИЦИАЛИЗАЦИЯ
@@ -149,7 +156,7 @@ class MLEngine:
 
         # -- 1. Конфигурация (из solution) --
         self.cfg = ml.Config()
-        self.cfg.forecast_points = DASHBOARD_FORECAST_STEPS
+        self.cfg.forecast_points = self.forecast_steps
         self.cfg.use_status_features = False
         self.cfg.use_gpu = False
         self.cfg.use_multi_seed = False
@@ -207,16 +214,11 @@ class MLEngine:
             self._all_routes = sorted(self.test_df["route_id"].unique().tolist())
         elif not self.train_df.empty:
             self._all_routes = sorted(self.train_df["route_id"].unique().tolist())
+        self._all_routes_set = set(self._all_routes)
         logger.info("  Маршрутов: %d", len(self._all_routes))
 
         # -- 7. Загрузка LightGBM моделей --
-        for step in range(1, DASHBOARD_FORECAST_STEPS + 1):
-            model_file = self.models_dir / f"model_step_{step}.txt"
-            if model_file.exists():
-                self.models[step] = lgb.Booster(model_file=str(model_file))
-                logger.info("  Модель шага %d загружена", step)
-            else:
-                logger.warning("  Модель не найдена: %s", model_file)
+        self._load_models()
 
         # -- 8. Загрузка feature_cols --
         fc_path = self.models_dir / "feature_cols.json"
@@ -264,6 +266,8 @@ class MLEngine:
         if not self.train_df.empty:
             self._build_last_rows_from_train()
 
+        self._invalidate_snapshot_cache()
+
         logger.info("=" * 60)
         logger.info("ML Engine ГОТОВ: %d моделей, %d признаков, время=%s",
                      len(self.models), len(self.feature_cols), self.current_virtual_time)
@@ -299,6 +303,105 @@ class MLEngine:
             logger.error("  Ошибка генерации last_rows: %s", e)
             self.last_rows = self.train_df.groupby("route_id").tail(1).set_index("route_id")
 
+    def _invalidate_snapshot_cache(self):
+        self._snapshot_time = None
+        self._snapshot_data = None
+
+    def _load_models(self):
+        """Загружает все model_step_*.txt и синхронизирует число шагов прогноза."""
+        self.models = {}
+        self.model_steps = []
+
+        step_files = sorted(self.models_dir.glob("model_step_*.txt"))
+        if not step_files:
+            logger.warning("  В %s не найдено ни одной модели model_step_*.txt", self.models_dir)
+            return
+
+        for model_file in step_files:
+            name = model_file.stem
+            try:
+                step = int(name.split("_")[-1])
+            except Exception:
+                logger.warning("  Пропуск файла с неподходящим именем: %s", model_file.name)
+                continue
+
+            try:
+                self.models[step] = lgb.Booster(model_file=str(model_file))
+                logger.info("  Модель шага %d загружена", step)
+            except Exception as exc:
+                logger.error("  Ошибка загрузки %s: %s", model_file.name, exc)
+
+        self.model_steps = sorted(self.models)
+        if self.model_steps:
+            self.forecast_steps = int(max(self.model_steps))
+            self.cfg.forecast_points = self.forecast_steps
+            if self.forecast_steps != DASHBOARD_FORECAST_STEPS:
+                logger.warning(
+                    "  Горизонт прогноза скорректирован до %d шагов по наличию моделей (requested=%d)",
+                    self.forecast_steps,
+                    DASHBOARD_FORECAST_STEPS,
+                )
+            logger.info("  Используем шаги моделей: %s", self.model_steps)
+
+    def _get_or_build_snapshot(self) -> Dict[str, object]:
+        """Кэширует сводку по всем маршрутам для текущего виртуального времени."""
+        if (
+            self._snapshot_data is not None
+            and self._snapshot_time is not None
+            and self.current_virtual_time == self._snapshot_time
+        ):
+            return self._snapshot_data
+
+        self._snapshot_data = self._build_global_snapshot()
+        self._snapshot_time = self.current_virtual_time
+        return self._snapshot_data
+
+    def _build_global_snapshot(self) -> Dict[str, object]:
+        """Строит прогнозы/сводку/алерты по всем маршрутам на текущий момент времени."""
+        route_forecasts: Dict[object, List[dict]] = {}
+        alerts: List[dict] = []
+        total_forecast = 0.0
+        total_trucks = 0
+
+        for route_id in self._all_routes:
+            points = self._build_forecast(route_id)
+            route_forecasts[route_id] = points
+
+            fc_vals = [float(pt["forecast"]) for pt in points if pt.get("forecast") is not None]
+            if not fc_vals:
+                continue
+
+            route_sum = float(sum(fc_vals))
+            if route_sum <= 0:
+                continue
+
+            total_forecast += route_sum
+            trucks = int(math.ceil(route_sum / TRUCK_CAPACITY))
+            total_trucks += trucks
+
+            peak_point = max(points, key=lambda p: float(p.get("forecast") or 0.0))
+            peak_step = int(peak_point.get("step", 0))
+
+            alerts.append({
+                "route_id": str(route_id),
+                "office_id": str(self._get_office_id(route_id)),
+                "predicted_peak": round(float(peak_point.get("forecast") or 0.0), 1),
+                "recommended_trucks": trucks,
+                "peak_time": str(peak_point.get("time", "")),
+                "time_to_peak_minutes": peak_step * 30,
+            })
+
+        alerts.sort(key=lambda a: (a["recommended_trucks"], a["predicted_peak"]), reverse=True)
+
+        return {
+            "route_forecasts": route_forecasts,
+            "summary": {
+                "total_forecast_volume": round(total_forecast, 1),
+                "total_trucks_needed": int(total_trucks),
+            },
+            "alerts": alerts,
+        }
+
     # ==========================================================
     #  ПУБЛИЧНЫЕ МЕТОДЫ
     # ==========================================================
@@ -314,6 +417,7 @@ class MLEngine:
                 if self.current_virtual_time > max_time:
                     logger.warning("Конец тестовой выборки, время сброшено")
                     self.current_virtual_time = self.test_df["timestamp"].min()
+            self._invalidate_snapshot_cache()
         return self.current_virtual_time
 
     def get_dashboard_data(self, route_id) -> dict:
@@ -326,49 +430,32 @@ class MLEngine:
 
         route_id = self._cast_route_id(route_id)
         time_str = self.current_virtual_time.strftime("%Y-%m-%dT%H:%M:%SZ")
+        snapshot = self._get_or_build_snapshot()
+        route_forecasts = snapshot.get("route_forecasts", {})
 
         # 1. История
         timeline = self._build_history(route_id)
 
         # 2. ML прогноз
-        forecast_points = self._build_forecast(route_id)
+        forecast_points = route_forecasts.get(route_id, [])
+        if not forecast_points:
+            forecast_points = self._build_forecast(route_id)
         timeline.extend(forecast_points)
-
-        # 3. Метрики
-        fc_vals = [pt["forecast"] for pt in forecast_points if pt["forecast"] is not None]
-        total_forecast = sum(fc_vals)
-        trucks = math.ceil(total_forecast / 33) if total_forecast > 0 else 0
-
-        peak_val = max(fc_vals) if fc_vals else 0
-        peak_time = time_str
-        for pt in forecast_points:
-            if pt.get("forecast") == peak_val:
-                peak_time = pt["time"]
-                break
-
-        office_id = self._get_office_id(route_id)
 
         return {
             "system_time": time_str,
             "routes": [str(r) for r in self._all_routes],
-            "summary": {
-                "total_forecast_volume": round(total_forecast, 1),
-                "total_trucks_needed": trucks,
+            "summary": snapshot.get("summary", {"total_forecast_volume": 0.0, "total_trucks_needed": 0}),
+            "meta": {
+                "forecast_steps": int(len(self.model_steps)),
+                "routes_count": int(len(self._all_routes)),
+                "data_mode": "full_test",
             },
             "chart_data": {
                 "route_id": str(route_id),
                 "timeline": timeline,
             },
-            "alerts": [
-                {
-                    "route_id": str(route_id),
-                    "office_id": str(office_id),
-                    "predicted_peak": round(peak_val, 1),
-                    "recommended_trucks": trucks,
-                    "peak_time": peak_time,
-                    "time_to_peak_minutes": 60,
-                }
-            ] if trucks > 0 else [],
+            "alerts": snapshot.get("alerts", []),
         }
 
     # ==========================================================
@@ -376,12 +463,22 @@ class MLEngine:
     # ==========================================================
     def _cast_route_id(self, route_id):
         """Преобразование route_id к правильному типу."""
-        if self._all_routes and isinstance(self._all_routes[0], (int, np.integer)):
+        if not self._all_routes:
+            return route_id
+
+        if route_id is None or route_id == "":
+            return self._all_routes[0]
+
+        casted = route_id
+        if isinstance(self._all_routes[0], (int, np.integer)):
             try:
-                return int(route_id)
+                casted = int(route_id)
             except (ValueError, TypeError):
-                pass
-        return route_id
+                casted = route_id
+
+        if casted not in self._all_routes_set:
+            return self._all_routes[0]
+        return casted
 
     def _get_office_id(self, route_id) -> object:
         """Получить office_id для route_id."""
@@ -470,9 +567,7 @@ class MLEngine:
         )
 
         points = []
-        for step in range(1, DASHBOARD_FORECAST_STEPS + 1):
-            if step not in self.models:
-                continue
+        for step in self.model_steps:
 
             future_time = self.current_virtual_time + timedelta(minutes=step * 30)
             step_test = step_test_base.copy()
@@ -517,6 +612,7 @@ class MLEngine:
                 "fact": None,
                 "forecast": round(pred, 1),
                 "baseline": baseline,
+                "step": step,
             })
 
         return points
