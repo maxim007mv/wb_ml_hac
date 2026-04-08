@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.env
+
+# Data (too large for git)
+backend/data/*.parquet
+
+# Node
+sds-dashboard/node_modules/
+sds-dashboard/dist/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+.DS_Store
